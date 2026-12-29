@@ -9,3 +9,4 @@ smugmug_photos/
 /OLD
 *.sqlite3
 *.csv
+*.log
