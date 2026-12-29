@@ -520,22 +520,19 @@ def scan_and_download(session, db):
     print(f"\nDone: {len(queue) - errors} downloaded, {errors} failed (failures are offered again next time).")
 
 
-def organize_existing(db):
-    """Move earlier downloads into the folder matching their gallery URL."""
+def pending_moves(db):
+    """Downloads whose folder no longer matches their gallery URL (for example, after a rename)."""
     moves = []
     for album, key, path, url_path in db.execute(
-            "SELECT i.album_uri, i.image_key, i.local_path, g.url_path FROM items i "
-            "JOIN galleries g USING(album_uri) WHERE i.local_path IS NOT NULL AND g.url_path IS NOT NULL"):
+            "SELECT i.album_uri, i.image_key, i.local_path, g.url_path FROM items i JOIN galleries g "
+            "USING(album_uri) WHERE g.gone=0 AND i.local_path IS NOT NULL AND g.url_path IS NOT NULL"):
         source = Path(path)
         if source.is_file() and source.parent != local_dir(url_path):
             moves.append((album, key, source, local_dir(url_path)))
-    if not moves:
-        print("Nothing needs moving.")
-        return
-    for _, _, source, folder in moves:
-        print(f"  {source} -> {folder}")
-    if input(f"Move these {len(moves)} file(s)? [y/N]: ").strip().lower() != "y":
-        return
+    return moves
+
+
+def do_moves(db, moves):
     for album, key, source, folder in moves:
         folder.mkdir(parents=True, exist_ok=True)
         target = unique_target(folder, source.name)
@@ -543,6 +540,18 @@ def organize_existing(db):
         with db:
             db.execute("UPDATE items SET local_path=? WHERE album_uri=? AND image_key=?",
                        (str(target), album, key))
+
+
+def organize_existing(db):
+    moves = pending_moves(db)
+    if not moves:
+        print("Nothing needs moving.")
+        return
+    for _, _, source, folder in moves:
+        print(f"  {source} -> {folder}")
+    if input(f"Move these {len(moves)} file(s)? [y/N]: ").strip().lower() != "y":
+        return
+    do_moves(db, moves)
     print("Moved.")
 
 
@@ -635,7 +644,9 @@ class Tee:
 
 def start_log():
     LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    log = open(LOG_PATH, "a", encoding="utf-8", errors="replace")
+    if LOG_PATH.exists():   # keep only this run and the one before
+        LOG_PATH.replace(LOG_PATH.with_name(LOG_PATH.stem + ".previous" + LOG_PATH.suffix))
+    log = open(LOG_PATH, "w", encoding="utf-8", errors="replace")
     sys.stdout, sys.stderr = Tee(sys.stdout, log), Tee(sys.stderr, log)
     print(f"--- started; log file: {LOG_PATH}")
 

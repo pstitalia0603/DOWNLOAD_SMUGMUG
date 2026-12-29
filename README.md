@@ -1,26 +1,17 @@
 # Download Your SmugMug Photos Using the API
 
-A Python-based tool to download your SmugMug photos and videos using the SmugMug API.
-
-## 📸 SmugMug Photo Downloader
-
-This Python script authenticates with the SmugMug API using OAuth 1.0a, retrieves your albums and images, and downloads them into locally organized folders.
-
-API credentials and download settings are stored securely in a `.env` file instead of being hardcoded into the Python script.
+A Python tool that backs up new SmugMug photos and videos into folders matching your SmugMug URLs. You choose what to download. It never changes or deletes anything on SmugMug.
 
 ## 🚀 Features
 
-- OAuth 1.0a authentication with manual PIN entry.
-- Fetches authenticated user information (nickname, user key, etc.).
-- Retrieves all SmugMug albums with automatic pagination.
-- Retrieves all images within each album with automatic pagination.
-- Downloads photos and supported videos.
-- Organizes downloads into individual album folders.
-- Configurable download destination through `.env`.
-- Handles SmugMug API rate limits (HTTP 429).
-- Respects `Retry-After` headers when rate limits are reached.
-- Displays API rate-limit information.
-- Skips files that have already been downloaded.
+- OAuth 1.0a sign-in with PIN (read-only access).
+- Browser page or text menu; choose galleries, then individual items.
+- SQLite history, so downloaded files are not offered again.
+- Skips identical duplicates within a gallery.
+- Checksum verification, retries, rate-limit handling, progress and Stop.
+- **My library**: browse, play, search, sort, copy, find duplicates.
+- **Compare with SmugMug**: mirror moves and removals locally, after you confirm.
+- CSV inventory of folders and galleries. Log file.
 
 ## 🔐 SmugMug API Credentials
 
@@ -34,7 +25,7 @@ Before using this script, you need to register your application with SmugMug and
 
 ## 🛠️ Requirements
 
-- Python 3.7+
+- Python 3.9+
 - `requests`
 - `requests-oauthlib`
 - `python-dotenv`
@@ -66,7 +57,9 @@ Your project directory should look like this:
 ```text
 D:\DOWNLOAD_SMUGMUG\
 │
-├── smugmug_downloader.py
+├── smugmug_gui.py
+├── smugmug_sync_v3.py
+├── smugmug_library.py
 ├── requirements.txt
 ├── .env
 ├── .env.example
@@ -86,7 +79,13 @@ Create a `.env` file by copying `.env.example`.
 SMUGMUG_API_KEY=YOUR_API_KEY
 SMUGMUG_API_SECRET=YOUR_API_SECRET
 DOWNLOAD_FOLDER=P:\MySmugMugBackup
+# Optional
+SMUGMUG_DB=D:/DOWNLOAD_SMUGMUG/history.sqlite3
+SMUGMUG_LOG=D:/DOWNLOAD_SMUGMUG/smugmug.log
+# SMUGMUG_TOKEN_FILE=D:/DOWNLOAD_SMUGMUG/smugmug_oauth.json
 ```
+
+Keep the database on a local drive, not a NAS or synced folder (this avoids `disk I/O error`). By default the database and log are in `.smugmug_sync` in your user folder. Keep the saved token file private and out of Git, like `.env`.
 
 Replace `YOUR_API_KEY` and `YOUR_API_SECRET` with your actual SmugMug credentials.
 
@@ -119,99 +118,44 @@ The destination folder and individual album folders are automatically created if
 
 ## 📥 Folder Structure After Download
 
-Photos and videos are organized by album name.
-
-Example:
-
-```text
-P:\MySmugMugBackup\
-│
-├── Summer Vacation 2023\
-│   ├── IMG_001.jpg
-│   ├── IMG_002.jpg
-│   └── ...
-│
-├── Family Reunion\
-│   ├── photo1.jpg
-│   ├── photo2.jpg
-│   └── ...
-│
-└── Other Albums\
-    └── ...
-```
+Folders follow each gallery's URL: `/Travel/Italy/Rome-2024` becomes `DOWNLOAD_FOLDER\Travel\Italy\Rome-2024\`.
 
 ## 🧪 Usage
 
-### 1. Install Dependencies
-
 ```powershell
-python -m pip install -r requirements.txt
+python smugmug_gui.py
 ```
 
-### 2. Configure Credentials
+Sign in when asked, then use the page that opens. Keep the terminal open; Ctrl+C quits.
 
-Make sure your `.env` file contains:
+1. Tick galleries, then **Find new items**.
+2. Tick items (Shift-click selects a range), then **Download selected**.
+3. **Never show selected** hides items. **Stop after current** ends a batch.
+4. **Refresh gallery list** after adding or renaming galleries. It lists renamed URLs and offers to move your files.
+5. **Export counts (CSV)** writes one row per folder and gallery.
 
-- SmugMug API key
-- SmugMug API secret
-- Desired download folder
+**Include downloaded files that are now gone** offers recorded files again if they are no longer where they were saved. **Keep files that fail the checksum** saves them with `(unverified)` in the name; check them yourself.
 
-### 3. Run the Downloader
+### My library
 
-```powershell
-python smugmug_downloader.py
-```
+Browse and play local files (some video formats will not play in a browser), search, sort, and save copies elsewhere.
 
-### 4. Authenticate with SmugMug
+- **Find duplicates** compares contents within each folder and moves the extras you confirm to `_Duplicates`.
+- **Compare with SmugMug** reads every gallery. Moved images are moved locally; files no longer found go to `_Removed from SmugMug`. You review the list first. It only covers files in the download history.
 
-The script will:
+Nothing is deleted. Empty those two folders yourself when you are sure.
 
-1. Start an OAuth 1.0a authentication session.
-2. Display a SmugMug authorization URL.
-3. Open the URL in your browser.
-4. Authorize the application.
-5. Provide a PIN.
-6. Enter the PIN into the command prompt.
+### Text menu
 
-Once authenticated, the script retrieves your albums.
+`python smugmug_sync_v3.py` offers downloading, choosing galleries, refreshing, moving files to match URLs, restoring hidden items and the CSV export. Restoring hidden items is only available here. Run one of the two scripts at a time.
 
-### 5. Select Albums to Download
+## 🧠 Troubleshooting
 
-The downloader displays your albums in pages of 15.
-
-Available commands:
-
-| Input        | Action                      |
-| ------------ | --------------------------- |
-| Album number | Download the selected album |
-| `n`          | Next page                   |
-| `p`          | Previous page               |
-| `q`          | Quit                        |
-
-After downloading an album, you can choose whether to download another.
-
-## 🧠 Notes
-
-- SmugMug API responses are automatically paginated.
-- API rate limits are monitored using response headers.
-- When HTTP 429 is received, the script waits before retrying.
-- Existing files are skipped to avoid unnecessary downloads.
-- Photos and supported videos are downloaded into their respective album folders.
-- The download destination is controlled by `DOWNLOAD_FOLDER` in `.env`.
-- Make sure your configured destination drive is accessible before running the script.
-- If authentication fails or access is forbidden, you may need to authenticate again.
-
-## 📝 To-Do
-
-Potential future improvements:
-
-- [ ] Incremental syncing (download only new or changed files).
-- [ ] Progress bar showing download status.
-- [ ] Logging to a file.
-- [ ] Download summary report.
-- [ ] Retry handling for temporary network errors.
-- [ ] Resume interrupted album downloads.
-- [ ] Configurable album selection and filtering.
+- **Log:** `smugmug.log` is the current run and `smugmug.previous.log` the one before. Older runs are removed.
+- **Looks stuck:** watch the progress bar. In Windows, clicking in the terminal can pause the script; press Enter.
+- **`Rate limited`:** the script waits and continues.
+- **Checksum mismatch:** the file is retried three times and not saved unless you allow it.
+- **Sign-in problems:** delete the saved token file (`smugmug_oauth.json` by default) and sign in again.
 
 ## 📄 License
 

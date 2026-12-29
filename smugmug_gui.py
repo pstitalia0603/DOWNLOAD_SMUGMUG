@@ -1,8 +1,10 @@
 """Point-and-click front end for smugmug_sync_v3.py (keep both files in the same folder).
 Run:  python smugmug_gui.py      Stop: press Ctrl+C in the terminal."""
-import json, secrets, sqlite3, threading, time, traceback, webbrowser
+import json, mimetypes, re, secrets, sqlite3, threading, time, traceback, webbrowser
+from urllib.parse import parse_qs, urlparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import smugmug_library as lib
 import smugmug_sync_v3 as core
 
 TOKEN = secrets.token_urlsafe(16)
@@ -56,7 +58,7 @@ button:not(:disabled):hover{border-color:var(--accent)}
 @media(max-width:700px){body{display:block;height:auto}aside{max-height:45vh}}
 </style>
 <header><h1>SmugMug Backup</h1>
-<button id="refresh">Refresh gallery list</button><button id="export">Export counts (CSV)</button></header>
+<a href="/library">My library</a><button id="refresh">Refresh gallery list</button><button id="export">Export counts (CSV)</button></header>
 <aside><h2>Galleries to check</h2>
 <input type="search" id="filter" placeholder="Filter by name" aria-label="Filter galleries">
 <button class="primary" id="scan">Find new items</button>
@@ -116,7 +118,9 @@ $('filter').oninput=()=>{const q=$('filter').value.toLowerCase();
   all('#galleries .row').forEach(l=>l.hidden=!l.dataset.path.toLowerCase().includes(q));
   all('#galleries details').forEach(d=>{d.hidden=!d.querySelector('.row:not([hidden])');
     d.open=q?!d.hidden:!!d.querySelector('.gallery:checked')})};
-$('refresh').onclick=()=>job(async()=>{say('Refreshing…');show(await api('refresh'));say('Gallery list updated.')});
+$('refresh').onclick=()=>job(async()=>{say('Refreshing…');const r=await api('refresh');show(r.galleries);
+  say('Gallery list updated. '+(r.renamed.length?'Renamed: '+r.renamed.join('; '):'No renamed URLs.'));
+  if(r.moves.length&&confirm('Move '+r.moves.length+' file(s) to match SmugMug?\\n\\n'+r.moves.slice(0,15).join('\\n'))){await api('move');say('Files moved.')}});
 $('scan').onclick=()=>job(async()=>{
   const chosen=all('.gallery:checked'); if(!chosen.length){say('Tick at least one gallery first.');return}
   await api('select',{albums:chosen.map(b=>b.value)});
@@ -174,11 +178,32 @@ def gallery_list(db):
 
 def handle(db, action, data):
     session = STATE["session"]
+    if action == "library":
+        return lib.library(db)
+    if action == "dupes":
+        return lib.duplicates()
+    if action == "dedupe":
+        return lib.dedupe(db, data["groups"])
+    if action == "compare":
+        return lib.compare(session, db, STATE["root"])
+    if action == "apply":
+        return lib.apply(db, data["ids"])
+    if action == "copy":
+        return lib.copy(data["files"], data["dest"])
+    if action == "move":
+        core.do_moves(db, core.pending_moves(db))
+        return {}
     if action == "refresh":
+        before = {g["album"]: g["path"] for g in gallery_list(db)}
         core.refresh_galleries(session, db, STATE["root"])
+        now = gallery_list(db)
+        return {"galleries": now,
+                "renamed": [f'{before[g["album"]]} -> {g["path"]}' for g in now
+                            if before.get(g["album"], g["path"]) != g["path"]],
+                "moves": [f"{source} -> {folder}" for _, _, source, folder in core.pending_moves(db)]}
     if action == "export":
         return {"csv": core.inventory_csv(session, db)}
-    if action in ("refresh", "galleries"):
+    if action == "galleries":
         return gallery_list(db)
     if action == "select":
         with db:
@@ -224,7 +249,40 @@ class Handler(BaseHTTPRequestHandler):
         # Only answer requests addressed to this computer.
         if self.headers.get("Host", "").split(":")[0] != "127.0.0.1":
             return self.reply(403, "{}")
-        self.reply(200, PAGE.replace("__TOKEN__", TOKEN), "text/html")
+        url = urlparse(self.path)
+        if url.path == "/file":
+            return self.send_file(parse_qs(url.query))
+        page = lib.PAGE if url.path == "/library" else PAGE
+        self.reply(200, page.replace("__TOKEN__", TOKEN), "text/html")
+
+    def send_file(self, query):
+        try:
+            if query["t"][0] != TOKEN:
+                raise PermissionError
+            path = lib.inside(query["p"][0])
+            size = path.stat().st_size
+            start, end = 0, size - 1
+            wanted = re.match(r"bytes=(\d+)-(\d*)", self.headers.get("Range", ""))
+            if wanted:   # lets videos seek
+                start, end = int(wanted[1]), min(int(wanted[2] or end), end)
+            self.send_response(206 if wanted else 200)
+            kind = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+            self.send_header("Content-Type", "video/mp4" if kind == "video/quicktime" else kind)
+            self.send_header("Content-Length", str(end - start + 1))
+            self.send_header("Accept-Ranges", "bytes")
+            if wanted:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            self.end_headers()
+            with open(path, "rb") as handle:
+                handle.seek(start)
+                left = end - start + 1
+                while left > 0 and (chunk := handle.read(min(left, 1 << 20))):
+                    self.wfile.write(chunk)
+                    left -= len(chunk)
+        except ConnectionError:
+            pass
+        except (OSError, KeyError, RuntimeError):
+            self.send_error(404)
 
     def do_POST(self):
         if self.headers.get("X-Token") != TOKEN:
@@ -232,6 +290,9 @@ class Handler(BaseHTTPRequestHandler):
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if self.path == "/progress":   # answered while a download holds the lock
             return self.reply(200, json.dumps(dict(core.PROGRESS)))
+        if self.path == "/cancel":
+            lib.CANCEL[0] = True
+            return self.reply(200, "{}")
         with LOCK:
             core.PROGRESS.clear()
             db = None
