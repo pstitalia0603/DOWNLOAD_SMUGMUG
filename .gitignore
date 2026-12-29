@@ -6,3 +6,6 @@ smugmug_photos/
 *_old*
 *.json
 *.xlsx
+/OLD
+*.sqlite3
+*.csv

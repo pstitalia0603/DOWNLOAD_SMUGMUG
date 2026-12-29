@@ -12,10 +12,13 @@ Run:      python smugmug_sync_v3.py
 """
 
 import json
+import csv
 import hashlib
+import io
 import os
 import re
 import shutil
+import sys
 import sqlite3
 import time
 from pathlib import Path
@@ -135,9 +138,39 @@ def image_key(image_uri):
     return image_uri.rstrip("/").rsplit("/", 1)[-1].rsplit("-", 1)[0]
 
 
+def local_db_path():
+    """Keep the database on this computer's own disk, not in the download folder."""
+    if os.getenv("SMUGMUG_DB"):
+        return Path(os.getenv("SMUGMUG_DB")).expanduser()
+    tag = hashlib.md5(str(DOWNLOAD_FOLDER).encode()).hexdigest()[:8]
+    return Path.home() / ".smugmug_sync" / f"history-{tag}.sqlite3"
+
+
 def connect_db():
     DOWNLOAD_FOLDER.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(DB_PATH)
+    path = local_db_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if DB_PATH.is_file() and not path.exists():
+        temp = path.with_suffix(".copying")
+        temp.unlink(missing_ok=True)
+        staged = path.with_suffix(".old")
+        shutil.copyfile(DB_PATH, staged)
+        journal = Path(str(DB_PATH) + "-journal")
+        if journal.exists():
+            shutil.copyfile(journal, str(staged) + "-journal")
+        source, copy = sqlite3.connect(staged), sqlite3.connect(temp)
+        try:
+            source.backup(copy)
+        except sqlite3.Error as exc:
+            raise SystemExit(f"Could not read your old history at {DB_PATH}: {exc}\n"
+                             "Check that the drive is connected, then run again.")
+        finally:
+            source.close()
+            copy.close()
+        temp.replace(path)
+        staged.unlink(missing_ok=True)
+        print(f"Copied download history to {path}")
+    db = sqlite3.connect(path, timeout=30)
     db.executescript("""
         CREATE TABLE IF NOT EXISTS galleries (
             album_uri TEXT PRIMARY KEY, node_uri TEXT, gallery_name TEXT NOT NULL,
@@ -147,6 +180,8 @@ def connect_db():
             album_uri TEXT NOT NULL, image_key TEXT NOT NULL, local_path TEXT,
             downloaded_at TEXT, ignored INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (album_uri, image_key));
+        CREATE TABLE IF NOT EXISTS folders (
+            url_path TEXT PRIMARY KEY, name TEXT, node_uri TEXT, web_uri TEXT);
     """)
     columns = {r[1] for r in db.execute("PRAGMA table_info(galleries)")}
     if "url_path" not in columns:
@@ -184,10 +219,13 @@ def refresh_galleries(session, db, root_uri):
 
     def visit(node_uri, parent_path):
         nonlocal found
+        print(f"  reading {parent_path or '/'} ...", flush=True)
         # Note: no slash before "!children".
         for node in paged_items(session, node_uri + "!children", "Node"):
             url_path = node.get("UrlPath") or f"{parent_path}/{node.get('UrlName') or node.get('Name')}"
             if node.get("Type") == "Folder":
+                db.execute("INSERT OR REPLACE INTO folders VALUES (?,?,?,?)", ("/" + url_path.strip("/"),
+                           node.get("Name"), node.get("Uri"), node.get("WebUri")))
                 visit(node["Uri"], url_path)
             elif node.get("Type") == "Album":
                 album_uri = node.get("Uris", {}).get("Album", {}).get("Uri")
@@ -206,6 +244,7 @@ def refresh_galleries(session, db, root_uri):
 
     with db:  # all or nothing: a failed refresh changes nothing
         db.execute("UPDATE galleries SET gone=1")
+        db.execute("DELETE FROM folders")
         visit(root_uri, "")
     print(f"Found {found} galleries. New ones start unselected.")
 
@@ -258,12 +297,19 @@ def has_file(path, is_video):
 
 
 def new_items(session, db, album_uri, redownload_missing):
-    result = []
-    for item in paged_items(session, album_uri + "!images", "AlbumImage"):
+    result, seen = [], {}   # seen: checksum -> name of the copy we are keeping
+    everything = list(paged_items(session, album_uri + "!images", "AlbumImage"))
+    known = {r[0] for r in db.execute("SELECT image_key FROM items WHERE album_uri=?", (album_uri,))}
+    # Copies already in the history win over new ones.
+    everything.sort(key=lambda i: (i.get("ImageKey") or image_key(i["Uris"]["Image"]["Uri"])) not in known)
+    for item in everything:
         key = item.get("ImageKey") or image_key(item["Uris"]["Image"]["Uri"])
         row = db.execute("SELECT local_path, ignored FROM items WHERE album_uri=? AND image_key=?",
                          (album_uri, key)).fetchone()
+        checksum = item.get("ArchivedMD5")   # identical checksum = identical original file
         if row:
+            if checksum:
+                seen.setdefault(checksum, item.get("FileName", key))
             path, ignored = row
             if ignored:
                 continue
@@ -271,6 +317,11 @@ def new_items(session, db, album_uri, redownload_missing):
             bad_video = is_video and path and Path(path).is_file() and not has_file(path, True)
             if not bad_video and (not redownload_missing or has_file(path, is_video)):
                 continue
+        elif checksum:
+            if checksum in seen:
+                print(f"  duplicate skipped: {item.get('FileName', key)} (same file as {seen[checksum]})", flush=True)
+                continue
+            seen[checksum] = item.get("FileName", key)
         item["key"] = key
         result.append(item)
     return result
@@ -355,7 +406,25 @@ def unique_target(folder, filename):
     return target
 
 
-def download_item(session, db, album_uri, url_path, item):
+def file_md5(path):
+    digest = hashlib.md5()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def record(db, album_uri, key, path):
+    with db:
+        db.execute("INSERT OR REPLACE INTO items(album_uri, image_key, local_path, downloaded_at, ignored) "
+                   "VALUES (?,?,?,CURRENT_TIMESTAMP,0)", (album_uri, key, str(path)))
+
+
+PROGRESS = {}   # current file, read by the browser page
+
+
+def download_item(session, db, album_uri, url_path, item, allow_unverified=False):
+    print(f"  starting {url_path}/{item.get('FileName', item['key'])}", flush=True)
     url, expected_md5 = media_source(session, item)
     folder = local_dir(url_path)
     folder.mkdir(parents=True, exist_ok=True)
@@ -364,22 +433,46 @@ def download_item(session, db, album_uri, url_path, item):
         name = Path(name).stem + (Path(urlparse(url).path).suffix or ".mp4")
     elif not Path(name).suffix:
         name += ".jpg"
+    existing = folder / safe_component(name)
+    if expected_md5 and existing.is_file() and file_md5(existing) == expected_md5.lower():
+        record(db, album_uri, item["key"], existing)
+        print(f"  = already on disk: {existing}")
+        return
     target = unique_target(folder, name)
     temp = target.with_name(target.name + ".part")
     digest = hashlib.md5()
     try:
         with api_get(session, url, stream=True) as response, open(temp, "wb") as output:
+            done = 0
+            total = int(response.headers.get("Content-Length") or 0)
+            PROGRESS.update(name=name, done=0, total=total)
             for chunk in response.iter_content(chunk_size=1024 * 1024):
                 output.write(chunk)
                 digest.update(chunk)
+                before, done = done, done + len(chunk)
+                PROGRESS["done"] = done
+                if done // 25_000_000 > before // 25_000_000:
+                    print(f"    {done / 1e6:.0f} MB so far ...", flush=True)
         if expected_md5 and digest.hexdigest() != expected_md5.lower():
-            raise RuntimeError("checksum mismatch; try again")
-        temp.replace(target)
+            detail = (f"checksum mismatch (got {temp.stat().st_size} bytes, "
+                      f"SmugMug lists {item.get('ArchivedSize', 'unknown')})")
+            if not allow_unverified or not temp.stat().st_size:
+                raise RuntimeError(detail)
+            existing = folder / safe_component(f"{Path(name).stem} (unverified){Path(name).suffix}")
+            target = unique_target(folder, existing.name)
+            print(f"  UNVERIFIED, saving anyway: {url_path}/{name}: {detail}", flush=True)
+        for old in [existing] + sorted(folder.glob("*")):
+            stem_ok = old == existing or re.fullmatch(
+                re.escape(existing.stem) + r" \(\d+\)" + re.escape(existing.suffix), old.name)
+            if (stem_ok and old.is_file() and old.stat().st_size == temp.stat().st_size
+                    and file_md5(old) == digest.hexdigest()):
+                target = old
+                break
+        else:
+            temp.replace(target)
     finally:
         temp.unlink(missing_ok=True)
-    with db:
-        db.execute("INSERT OR REPLACE INTO items(album_uri, image_key, local_path, downloaded_at, ignored) "
-                   "VALUES (?,?,?,CURRENT_TIMESTAMP,0)", (album_uri, item["key"], str(target)))
+    record(db, album_uri, item["key"], target)
     print(f"  + {target}")
 
 
@@ -407,8 +500,21 @@ def scan_and_download(session, db):
     errors = 0
     for album_uri, url_path, item in queue:
         try:
-            download_item(session, db, album_uri, url_path, item)
+            for attempt in (1, 2, 3):
+                try:
+                    download_item(session, db, album_uri, url_path, item)
+                    break
+                except (OSError, RuntimeError):
+                    if attempt == 3:
+                        raise
+                    time.sleep(5 * attempt)
         except Exception as exc:
+            disk = isinstance(exc, sqlite3.OperationalError) or (
+                isinstance(exc, OSError) and exc.errno in (5, 28, 30))
+            if disk:
+                print(f"\nStopping: storage problem while saving {url_path}: {exc!r}\n"
+                      f"Database: {local_db_path()}\nDownloads: {DOWNLOAD_FOLDER}")
+                return
             errors += 1
             print(f"  ! {url_path}/{item.get('FileName', item['key'])}: {exc}")
     print(f"\nDone: {len(queue) - errors} downloaded, {errors} failed (failures are offered again next time).")
@@ -440,7 +546,102 @@ def organize_existing(db):
     print("Moved.")
 
 
+# ------------------------------- Inventory ---------------------------------
+
+def inventory_csv(session, db):
+    """One row per folder and gallery, fixed columns. Folder counts include everything beneath."""
+    saved = dict(db.execute("SELECT album_uri, COUNT(*) FROM items WHERE local_path IS NOT NULL "
+                            "GROUP BY album_uri"))
+    albums = {}
+    try:  # album list: up to 100 galleries per request
+        nick = api_get(session, "/api/v2!authuser").json()["Response"]["User"]["NickName"]
+        for found in paged_items(session, f"/api/v2/user/{nick}!albums", "Album"):
+            albums[found["Uri"]] = found
+            if len(albums) % 100 == 0:
+                print(f"  counted {len(albums)} galleries ...", flush=True)
+    except Exception as exc:
+        print(f"  ! Album list failed, counting one gallery at a time: {exc}")
+
+    def parts_of(path):
+        return tuple(p for p in path.split("/") if p)
+
+    def new_folder(name="", node="", web=""):
+        return {"Type": "Folder", "Name": name, "Node URI": node, "Album URI": "", "Web URI": web,
+                "count": 0, "have": 0, "incomplete": False}
+
+    rows = {}
+    for url_path, name, node, web in db.execute("SELECT url_path, name, node_uri, web_uri FROM folders"):
+        rows[parts_of(url_path)] = new_folder(name, node, web)
+    for album, node, name, url_path in db.execute(
+            "SELECT album_uri, node_uri, gallery_name, url_path FROM galleries "
+            "WHERE gone=0 AND url_path IS NOT NULL").fetchall():
+        info = albums.get(album, {})
+        if info.get("ImageCount") is None:
+            print(f"  counting {url_path} ...", flush=True)
+            try:
+                info = api_get(session, album).json()["Response"]["Album"]
+            except Exception as exc:
+                print(f"  ! No count for {url_path}: {exc}")
+        parts, count, have = parts_of(url_path), info.get("ImageCount"), saved.get(album, 0)
+        rows[parts] = {"Type": "Gallery", "Name": name, "Node URI": node, "Album URI": album,
+                       "Web URI": info.get("WebUri", ""), "count": count, "have": have,
+                       "incomplete": count is None}
+        for depth in range(1, len(parts)):
+            folder = rows.setdefault(parts[:depth], new_folder(parts[depth - 1]))
+            folder["count"] += count or 0
+            folder["have"] += have
+            folder["incomplete"] |= count is None
+
+    columns = ["Type", "Name", "Depth", "Parent Folder", "Folder Path", "URL Path", "Node URI",
+               "Album URI", "Web URI", "Files on SmugMug", "Files in download history"]
+    out = io.StringIO()
+    writer = csv.DictWriter(out, columns, extrasaction="ignore")
+    writer.writeheader()
+    for parts in sorted(rows, key=lambda p: [x.casefold() for x in p]):
+        row, parent = rows[parts], parts[:-1]
+        row.update({"Depth": len(parts), "URL Path": "/" + "/".join(parts),
+                    "Folder Path": "/" + "/".join(parent),
+                    "Parent Folder": (rows[parent]["Name"] or parent[-1]) if parent else "",
+                    "Files on SmugMug": "unknown" if row["incomplete"] else row["count"],
+                    "Files in download history": row["have"]})
+        for key in ("Name", "Parent Folder"):  # stop spreadsheets reading a name as a formula
+            if str(row[key]).startswith(("=", "+", "-", "@")):
+                row[key] = "'" + row[key]
+        writer.writerow(row)
+    return out.getvalue()
+
+
+LOG_PATH = Path(os.getenv("SMUGMUG_LOG") or Path.home() / ".smugmug_sync" / "smugmug.log").expanduser()
+
+
+class Tee:
+    """Copy everything shown in the window into the log file, with timestamps."""
+    def __init__(self, screen, log):
+        self.screen, self.log, self.start = screen, log, True
+
+    def write(self, text):
+        self.screen.write(text)
+        for line in text.splitlines(keepends=True):
+            if self.start:
+                self.log.write(time.strftime("%Y-%m-%d %H:%M:%S  "))
+            self.log.write(line)
+            self.start = line.endswith("\n")
+        self.log.flush()
+
+    def flush(self):
+        self.screen.flush()
+        self.log.flush()
+
+
+def start_log():
+    LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    log = open(LOG_PATH, "a", encoding="utf-8", errors="replace")
+    sys.stdout, sys.stderr = Tee(sys.stdout, log), Tee(sys.stderr, log)
+    print(f"--- started; log file: {LOG_PATH}")
+
+
 def main():
+    start_log()
     db = connect_db()
     try:
         session = oauth_login()
@@ -450,7 +651,7 @@ def main():
         while True:
             print("\n1. Find new items and choose downloads\n2. Choose galleries\n"
                   "3. Refresh gallery list\n4. Move old downloads into URL-matching folders\n"
-                  "5. Restore ignored items\n6. Exit")
+                  "5. Restore ignored items\n6. Exit\n7. Export folder/gallery counts (CSV)")
             choice = input("Choose: ").strip()
             if choice == "1":
                 scan_and_download(session, db)
@@ -465,6 +666,10 @@ def main():
                     db.execute("DELETE FROM items WHERE ignored=1 AND local_path IS NULL")
                     db.execute("UPDATE items SET ignored=0")
                 print("Ignored items will be offered again.")
+            elif choice == "7":
+                report = DOWNLOAD_FOLDER / "smugmug_inventory.csv"
+                report.write_text(inventory_csv(session, db), encoding="utf-8-sig", newline="")
+                print(f"Saved {report}")
             elif choice == "6":
                 return
     finally:
